@@ -26,6 +26,15 @@ export function googleReviewUrl(placeId: string) {
   return `https://search.google.com/local/writereview?placeid=${encodeURIComponent(placeId)}`
 }
 
+export function ownerWhatsappFeedbackUrl(input: {
+  phone: string
+  outletName: string
+  rating: number
+}) {
+  const text = `Halo, saya ingin menyampaikan masukan untuk ${input.outletName}. Rating: ${input.rating}/5.`
+  return `https://wa.me/${input.phone}?text=${encodeURIComponent(text)}`
+}
+
 export function normalizeWhatsapp(raw?: string | null) {
   const value = raw?.trim() ?? ''
   if (!value) return null
@@ -75,6 +84,10 @@ export async function getPublicFeedbackCard(publicId: string) {
   const reviewMode = await liveModeForUnit(unit)
   if (reviewMode === 'GOOGLE_DIRECT') return null
   const servicePackage = await getServicePackage(unit.serviceTier)
+  const ownerPhone =
+    reviewMode === 'OWNER_WHATSAPP'
+      ? normalizeWhatsapp(unit.ownerWhatsapp)
+      : null
   return {
     publicId: unit.publicId,
     reviewMode,
@@ -83,6 +96,15 @@ export async function getPublicFeedbackCard(publicId: string) {
     outletName: unit.outlet.name,
     address: unit.outlet.formattedAddress,
     googleReviewUrl: googleReviewUrl(unit.outlet.googlePlaceId),
+    whatsappUrls: ownerPhone
+      ? [1, 2, 3, 4, 5].map((rating) =>
+          ownerWhatsappFeedbackUrl({
+            phone: ownerPhone,
+            outletName: unit.outlet!.name,
+            rating,
+          }),
+        )
+      : null,
   }
 }
 
@@ -117,10 +139,13 @@ export async function resolveFeedbackDestination(input: {
   if (reviewMode === 'OWNER_WHATSAPP') {
     const phone = normalizeWhatsapp(unit.ownerWhatsapp)
     if (!phone) throw new Error('Nomor WhatsApp owner belum siap.')
-    const text = `Halo, saya ingin menyampaikan masukan untuk ${unit.outlet!.name}. Rating: ${input.rating}/5.`
     return {
       kind: 'owner_whatsapp' as const,
-      url: `https://wa.me/${phone}?text=${encodeURIComponent(text)}`,
+      url: ownerWhatsappFeedbackUrl({
+        phone,
+        outletName: unit.outlet!.name,
+        rating: input.rating,
+      }),
     }
   }
   return {

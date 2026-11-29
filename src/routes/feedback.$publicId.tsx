@@ -5,7 +5,6 @@ import { useState } from 'react'
 import { AuthShell, AuthTitle } from '#/components/auth-shell'
 import { Alert } from '#/components/ui/alert'
 import { Button } from '#/components/ui/button'
-import { Card, CardContent } from '#/components/ui/card'
 import { Spinner } from '#/components/ui/spinner'
 import { Textarea } from '#/components/ui/textarea'
 import {
@@ -38,6 +37,7 @@ function FeedbackPage() {
   const resolveFn = useServerFn(resolveFeedbackDestinationFn)
   const submitFn = useServerFn(submitAnonymousFeedbackFn)
   const [rating, setRating] = useState<number | null>(null)
+  const [hoverRating, setHoverRating] = useState<number | null>(null)
   const [anonymousRating, setAnonymousRating] = useState<number | null>(null)
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
@@ -45,11 +45,29 @@ function FeedbackPage() {
   const [error, setError] = useState<string | null>(null)
   const showAnonymousForm = anonymousRating !== null && !submitted
 
-  async function chooseRating(nextRating: number) {
+  function chooseRating(nextRating: number) {
     setRating(nextRating)
     setAnonymousRating(null)
     setError(null)
     setSubmitted(false)
+    const intercepted = nextRating <= card.interceptMaxRating
+    if (!intercepted) {
+      window.location.assign(card.googleReviewUrl)
+      return
+    }
+    if (card.reviewMode === 'ANONYMOUS_WHATSAPP') {
+      setAnonymousRating(nextRating)
+      return
+    }
+    const whatsappUrl = card.whatsappUrls?.[nextRating - 1]
+    if (whatsappUrl) {
+      window.location.assign(whatsappUrl)
+      return
+    }
+    void resolveAndGo(nextRating)
+  }
+
+  async function resolveAndGo(nextRating: number) {
     setBusy(true)
     try {
       const result = await resolveFn({
@@ -108,67 +126,63 @@ function FeedbackPage() {
           WhatsApp tersambung.
         </Alert>
       ) : null}
-      <Card className="w-full">
-        <CardContent className="flex flex-col gap-5 p-6">
-          <div className="grid grid-cols-5 gap-2">
-            {[1, 2, 3, 4, 5].map((value) => (
-              <Button
-                aria-label={`Beri rating ${value} dari 5`}
-                aria-pressed={rating === value}
-                className="h-14 flex-col rounded-2xl px-1"
-                disabled={busy}
-                key={value}
-                onClick={() => void chooseRating(value)}
-                type="button"
-                variant={rating === value ? 'default' : 'outline'}
-              >
-                <StarIcon
-                  className={
-                    rating !== null && value <= rating
-                      ? 'fill-yellow-400 text-yellow-400'
-                      : 'text-muted-foreground'
-                  }
-                />
-                <span className="text-xs">{value}</span>
-              </Button>
-            ))}
-          </div>
-          {busy ? <Spinner className="self-center" /> : null}
-          {showAnonymousForm ? (
-            <form className="flex flex-col gap-3" onSubmit={submit}>
-              <label className="text-sm font-medium" htmlFor="feedback-message">
-                Ceritakan pengalamanmu
-              </label>
-              <Textarea
-                id="feedback-message"
-                maxLength={2000}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="Tulis masukanmu di sini…"
-                required
-                value={message}
+      <div className="flex w-full flex-col gap-6">
+        <div
+          aria-label="Pilih rating"
+          className="flex items-center justify-center gap-1"
+          role="radiogroup"
+        >
+          {[1, 2, 3, 4, 5].map((value) => (
+            <button
+              aria-checked={rating !== null && value <= rating}
+              aria-label={`Beri rating ${value} dari 5`}
+              className="p-1 transition-transform hover:scale-110 active:scale-95 disabled:opacity-50"
+              disabled={busy}
+              key={value}
+              onClick={() => chooseRating(value)}
+              onMouseEnter={() => setHoverRating(value)}
+              onMouseLeave={() => setHoverRating(null)}
+              role="radio"
+              type="button"
+            >
+              <StarIcon
+                className={
+                  value <= (hoverRating ?? rating ?? 0)
+                    ? 'size-11 fill-yellow-400 text-yellow-400'
+                    : 'size-11 text-muted-foreground/40'
+                }
               />
-              <p className="text-right text-xs text-muted-foreground">
-                {message.length}/2.000
-              </p>
-              <Button disabled={busy || message.trim().length === 0} type="submit">
-                Kirim masukan anonim
-              </Button>
-            </form>
-          ) : null}
-          {submitted ? (
-            <p className="text-center text-sm text-muted-foreground">
-              Terima kasih sudah membantu toko memperbaiki layanan.
+            </button>
+          ))}
+        </div>
+        {busy ? <Spinner className="self-center" /> : null}
+        {showAnonymousForm ? (
+          <form className="flex flex-col gap-3" onSubmit={submit}>
+            <label className="text-sm font-medium" htmlFor="feedback-message">
+              Ceritakan pengalamanmu
+            </label>
+            <Textarea
+              id="feedback-message"
+              maxLength={2000}
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder="Tulis masukanmu di sini…"
+              required
+              value={message}
+            />
+            <p className="text-right text-xs text-muted-foreground">
+              {message.length}/2.000
             </p>
-          ) : null}
-          {anonymousRating !== null ? null : (
-            <Button asChild className="self-center" variant="link">
-              <a href={card.googleReviewUrl} rel="noreferrer">
-                Tulis review di Google
-              </a>
+            <Button disabled={busy || message.trim().length === 0} type="submit">
+              Kirim masukan anonim
             </Button>
-          )}
-        </CardContent>
-      </Card>
+          </form>
+        ) : null}
+        {submitted ? (
+          <p className="text-center text-sm text-muted-foreground">
+            Terima kasih sudah membantu toko memperbaiki layanan.
+          </p>
+        ) : null}
+      </div>
     </AuthShell>
   )
 }
