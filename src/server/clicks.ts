@@ -437,81 +437,113 @@ export function summarizeClickBuckets(
 }
 
 export async function getUnitDetail(unitId: string) {
-  const unit = await db.query.units.findFirst({
-    where: eq(units.id, unitId),
-    with: { outlet: true, batch: true, owner: true },
-  })
-  if (!unit) return null
-
   const today = reportingDayKey()
   const firstDay = shiftReportingDay(today, -29)
   const since = reportingDayStart(firstDay)
-
-  const [totalRow] = await db
-    .select({ total: count() })
-    .from(clicks)
-    .where(eq(clicks.unitId, unit.id))
-
   const day = sqlDayBucket(clicks.at)
-  const dailyRows = await db
-    .select({
-      day,
-      total: count(),
-    })
-    .from(clicks)
-    .where(and(eq(clicks.unitId, unit.id), gte(clicks.at, since)))
-    .groupBy(day)
-    .orderBy(day)
+
+  const [
+    [row],
+    dailyRows,
+    feedback,
+    servicePackages,
+    whatsappGatewayOpen,
+  ] = await Promise.all([
+    db
+      .select({
+        id: units.id,
+        publicId: units.publicId,
+        type: units.type,
+        status: units.status,
+        serviceTier: units.serviceTier,
+        reviewMode: units.reviewMode,
+        ownerWhatsapp: units.ownerWhatsapp,
+        partnerRef: units.partnerRef,
+        activatedAt: units.activatedAt,
+        nfcEncodedAt: units.nfcEncodedAt,
+        ownerId: owners.id,
+        ownerEmail: owners.email,
+        ownerName: owners.name,
+        ownerStatus: owners.status,
+        ownerRole: owners.role,
+        batchId: stockBatches.id,
+        batchLabel: stockBatches.label,
+        outletId: outlets.id,
+        outletName: outlets.name,
+        outletAddress: outlets.formattedAddress,
+        outletPhotoUrl: outlets.photoUrl,
+        outletGooglePlaceId: outlets.googlePlaceId,
+        outletBaselineRating: outlets.baselineRating,
+        outletBaselineUserRatingCount: outlets.baselineUserRatingCount,
+        outletBaselineCapturedAt: outlets.baselineCapturedAt,
+        totalClicks: sql<number>`(select count(*) from ${clicks} where ${eq(clicks.unitId, units.id)})`,
+      })
+      .from(units)
+      .leftJoin(outlets, eq(units.outletId, outlets.id))
+      .leftJoin(stockBatches, eq(units.batchId, stockBatches.id))
+      .leftJoin(owners, eq(units.ownerId, owners.id))
+      .where(eq(units.id, unitId))
+      .limit(1),
+    db
+      .select({
+        day,
+        total: count(),
+      })
+      .from(clicks)
+      .where(and(eq(clicks.unitId, unitId), gte(clicks.at, since)))
+      .groupBy(day)
+      .orderBy(day),
+    listUnitFeedback(unitId),
+    getServicePackages(),
+    isWhatsappGatewayOpen(),
+  ])
+
+  if (!row) return null
 
   const map = new Map(dailyRows.map((r) => [r.day, Number(r.total)]))
   const daily = Array.from({ length: 30 }, (_, i) => {
     const date = shiftReportingDay(firstDay, i)
     return { date, count: map.get(date) ?? 0 }
   })
-  const [feedback, servicePackages, whatsappGatewayOpen] = await Promise.all([
-    listUnitFeedback(unit.id),
-    getServicePackages(),
-    isWhatsappGatewayOpen(),
-  ])
 
   return {
-    id: unit.id,
-    publicId: unit.publicId,
-    type: unit.type,
-    status: unit.status,
-    serviceTier: unit.serviceTier,
+    id: row.id,
+    publicId: row.publicId,
+    type: row.type,
+    status: row.status,
+    serviceTier: row.serviceTier,
     servicePackages,
     whatsappGatewayOpen,
-    reviewMode: unit.reviewMode,
-    ownerWhatsapp: unit.ownerWhatsapp,
-    partnerRef: unit.partnerRef,
-    holder: unit.owner
+    reviewMode: row.reviewMode,
+    ownerWhatsapp: row.ownerWhatsapp,
+    partnerRef: row.partnerRef,
+    holder: row.ownerId
       ? {
-          id: unit.owner.id,
-          email: unit.owner.email,
-          name: unit.owner.name,
-          status: unit.owner.status,
-          role: unit.owner.role,
+          id: row.ownerId,
+          email: row.ownerEmail!,
+          name: row.ownerName,
+          status: row.ownerStatus!,
+          role: row.ownerRole!,
         }
       : null,
-    activatedAt: stamp(unit.activatedAt),
-    nfcEncodedAt: stamp(unit.nfcEncodedAt),
-    redirectUrl: `${getAppUrl()}/r/${unit.publicId}`,
-    batch: unit.batch
-      ? { id: unit.batch.id, label: unit.batch.label }
+    activatedAt: stamp(row.activatedAt),
+    nfcEncodedAt: stamp(row.nfcEncodedAt),
+    redirectUrl: `${getAppUrl()}/r/${row.publicId}`,
+    batch: row.batchId
+      ? { id: row.batchId, label: row.batchLabel! }
       : null,
-    outlet: unit.outlet
+    outlet: row.outletId
       ? {
-          name: unit.outlet.name,
-          address: unit.outlet.formattedAddress,
-          photoUrl: unit.outlet.photoUrl,
-          googlePlaceId: unit.outlet.googlePlaceId,
-          baselineRating: unit.outlet.baselineRating,
-          baselineUserRatingCount: unit.outlet.baselineUserRatingCount,
-          baselineCapturedAt: stamp(unit.outlet.baselineCapturedAt),
+          name: row.outletName!,
+          address: row.outletAddress,
+          photoUrl: row.outletPhotoUrl,
+          googlePlaceId: row.outletGooglePlaceId!,
+          baselineRating: row.outletBaselineRating,
+          baselineUserRatingCount: row.outletBaselineUserRatingCount,
+          baselineCapturedAt: stamp(row.outletBaselineCapturedAt),
         }
       : null,
-    totalClicks: Number(totalRow?.total ?? 0),
+    totalClicks: Number(row.totalClicks ?? 0),
     daily,
     feedback,
   }
