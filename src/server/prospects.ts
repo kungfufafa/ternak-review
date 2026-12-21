@@ -1,6 +1,7 @@
-import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm'
 import { db } from '#/db'
 import { outlets, prospects, units } from '#/db/schema'
+import { inJsonEach, sqlVariableChunkSize } from '#/db/sql'
 import {
   closingBand,
   closingHint,
@@ -306,6 +307,17 @@ export async function saveProspect(input: {
   })
 }
 
+const PROSPECT_INSERT_CHUNK = sqlVariableChunkSize(
+  Object.keys(getTableColumns(prospects)).length,
+)
+
+function ownedPlaces(placeIds: readonly string[], ownerId?: string | null) {
+  const matchPlace = inJsonEach(prospects.googlePlaceId, placeIds)
+  return ownerId
+    ? and(matchPlace, eq(prospects.createdByOwnerId, ownerId))
+    : and(matchPlace, isNull(prospects.createdByOwnerId))
+}
+
 export async function saveProspectBatch(input: {
   places: PlaceSuggestion[]
   notes?: string
@@ -323,26 +335,148 @@ export async function saveProspectBatch(input: {
   if (unique.size > 80) {
     throw new Error('Maksimal 80 toko per sekali simpan.')
   }
-  let created = 0
-  let existing = 0
-  const saved = []
+
+  const now = new Date()
+  const notes = input.notes?.trim().slice(0, 500) || null
+  const partnerRef = input.partnerRef?.trim().slice(0, 80) || null
+  const ownerId = input.createdByOwnerId ?? null
+  const placeIds = [...unique.keys()]
+
+  const existingRows = await db.query.prospects.findMany({
+    where: ownedPlaces(placeIds, ownerId),
+  })
+  const existingByPlace = new Map(
+    existingRows.map((row) => [row.googlePlaceId, row]),
+  )
+
+  type ProspectRow = (typeof existingRows)[number]
+  const toUpdate: ProspectRow[] = []
+  const toInsert: PlaceSuggestion[] = []
+
   for (const place of unique.values()) {
-    const result = await upsertProspectRecord({
-      googlePlaceId: place.placeId,
-      name: place.name,
-      formattedAddress: place.address,
-      rating: place.rating,
-      userRatingCount: place.userRatingCount,
-      googleMapsUri: place.googleMapsUri,
-      primaryType: place.primaryType,
-      notes: input.notes,
-      partnerRef: input.partnerRef,
-      createdByOwnerId: input.createdByOwnerId,
-    })
-    if (result.created) created += 1
-    else existing += 1
-    saved.push(result.prospect)
+    const current = existingByPlace.get(place.placeId)
+    if (current) {
+      const keepSnapshot =
+        current.rating != null || current.userRatingCount != null
+      toUpdate.push({
+        ...current,
+        name: place.name,
+        formattedAddress: place.address,
+        googleMapsUri: place.googleMapsUri,
+        primaryType: place.primaryType,
+        notes: notes ?? current.notes,
+        partnerRef: partnerRef ?? current.partnerRef,
+        rating: keepSnapshot ? current.rating : place.rating,
+        userRatingCount: keepSnapshot
+          ? current.userRatingCount
+          : place.userRatingCount,
+        updatedAt: now,
+      })
+    } else {
+      toInsert.push(place)
+    }
   }
+
+  const insertChunks: PlaceSuggestion[][] = []
+  for (let i = 0; i < toInsert.length; i += PROSPECT_INSERT_CHUNK) {
+    insertChunks.push(toInsert.slice(i, i + PROSPECT_INSERT_CHUNK))
+  }
+
+  const [updatedIds, ...insertedChunks] = await Promise.all([
+    toUpdate.length > 0
+      ? db.all<{ id: string }>(sql`
+          update ${prospects}
+          set
+            name = json_extract(j.value, '$.name'),
+            formatted_address = json_extract(j.value, '$.formattedAddress'),
+            google_maps_uri = json_extract(j.value, '$.googleMapsUri'),
+            primary_type = json_extract(j.value, '$.primaryType'),
+            notes = json_extract(j.value, '$.notes'),
+            partner_ref = json_extract(j.value, '$.partnerRef'),
+            rating = json_extract(j.value, '$.rating'),
+            user_rating_count = json_extract(j.value, '$.userRatingCount'),
+            updated_at = ${now.getTime()}
+          from json_each(${JSON.stringify(
+            toUpdate.map((row) => ({
+              id: row.id,
+              name: row.name,
+              formattedAddress: row.formattedAddress,
+              googleMapsUri: row.googleMapsUri,
+              primaryType: row.primaryType,
+              notes: row.notes,
+              partnerRef: row.partnerRef,
+              rating: row.rating,
+              userRatingCount: row.userRatingCount,
+            })),
+          )}) as j
+          where ${prospects.id} = json_extract(j.value, '$.id')
+          returning ${prospects.id} as id
+        `)
+      : Promise.resolve([] as { id: string }[]),
+    ...insertChunks.map((chunk) =>
+      db
+        .insert(prospects)
+        .values(
+          chunk.map((place) => ({
+            googlePlaceId: place.placeId,
+            name: place.name,
+            formattedAddress: place.address,
+            rating: place.rating,
+            userRatingCount: place.userRatingCount,
+            googleMapsUri: place.googleMapsUri,
+            primaryType: place.primaryType,
+            notes,
+            partnerRef,
+            createdByOwnerId: ownerId,
+            createdAt: now,
+            updatedAt: now,
+          })),
+        )
+        .onConflictDoNothing({
+          target: [prospects.createdByOwnerId, prospects.googlePlaceId],
+        })
+        .returning(),
+    ),
+  ])
+
+  if (updatedIds.length !== toUpdate.length) {
+    throw new Error('Gagal memperbarui prospek.')
+  }
+
+  const rowByPlace = new Map<string, ProspectRow>()
+  for (const row of toUpdate) {
+    rowByPlace.set(row.googlePlaceId, row)
+  }
+
+  let created = 0
+  let existing = toUpdate.length
+  for (const chunk of insertedChunks) {
+    for (const row of chunk) {
+      rowByPlace.set(row.googlePlaceId, row)
+      created += 1
+    }
+  }
+
+  if (created < toInsert.length) {
+    const missingPlaceIds = toInsert
+      .map((place) => place.placeId)
+      .filter((placeId) => !rowByPlace.has(placeId))
+    const winners = await db.query.prospects.findMany({
+      where: ownedPlaces(missingPlaceIds, ownerId),
+    })
+    for (const row of winners) {
+      rowByPlace.set(row.googlePlaceId, row)
+      existing += 1
+    }
+  }
+
+  const saved = []
+  for (const placeId of placeIds) {
+    const row = rowByPlace.get(placeId)
+    if (!row) throw new Error('Gagal menyimpan prospek.')
+    saved.push(serializeProspect(row, now.getTime()))
+  }
+
   return { created, existing, prospects: saved }
 }
 
