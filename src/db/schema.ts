@@ -160,6 +160,7 @@ export const units = sqliteTable(
     index('units_review_mode_idx').on(t.reviewMode),
     index('units_partner_idx').on(t.partnerRef),
     index('units_batch_idx').on(t.batchId),
+    index('units_status_activated_idx').on(t.status, t.activatedAt),
   ],
 )
 

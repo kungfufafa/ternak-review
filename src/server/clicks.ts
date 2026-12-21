@@ -1,12 +1,12 @@
 import {
   and,
   count,
-  countDistinct,
   desc,
   eq,
   gte,
   isNotNull,
   isNull,
+  lt,
   or,
   sql,
 } from 'drizzle-orm'
@@ -46,77 +46,131 @@ function stamp(value: Date | number | null | undefined) {
   return value instanceof Date ? value.getTime() : Number(value)
 }
 
+const MAX_RANGE_COUNT_DAYS = 45
+
+async function queryClickStats(
+  days: number,
+  now: number,
+  monthStart?: Date,
+): Promise<{
+  buckets: Array<{ date: string; count: number }>
+  clicksThisMonth: number
+}> {
+  const today = reportingDayKey(now)
+  const firstDay = shiftReportingDay(today, -(days - 1))
+  const dates = Array.from({ length: days }, (_, i) =>
+    shiftReportingDay(firstDay, i),
+  )
+
+  if (days <= MAX_RANGE_COUNT_DAYS) {
+    // Each day becomes a covering-index range count on clicks_at_idx instead of
+    // running strftime() + a temp B-tree GROUP BY over every click row.
+    const fields: Record<string, ReturnType<typeof sql<number>>> = {}
+    if (monthStart) {
+      fields.monthTotal = sql<number>`(select count(*) from ${clicks} where ${gte(clicks.at, monthStart)})`
+    }
+    for (let i = 0; i < dates.length; i += 1) {
+      const start = reportingDayStart(dates[i]!)
+      const end = reportingDayStart(shiftReportingDay(dates[i]!, 1))
+      fields[`d${i}`] = sql<number>`(select count(*) from ${clicks} where ${and(gte(clicks.at, start), lt(clicks.at, end))})`
+    }
+    const [row] = await db.select(fields).from(sql`(select 1)`)
+    return {
+      clicksThisMonth: Number(row?.monthTotal ?? 0),
+      buckets: dates.map((date, i) => ({
+        date,
+        count: Number(row?.[`d${i}`] ?? 0),
+      })),
+    }
+  }
+
+  const since = reportingDayStart(firstDay)
+  const day = sqlDayBucket(clicks.at)
+  const [rows, monthRows] = await Promise.all([
+    db
+      .select({ day, total: count() })
+      .from(clicks)
+      .where(gte(clicks.at, since))
+      .groupBy(day)
+      .orderBy(day),
+    monthStart
+      ? db.select({ total: count() }).from(clicks).where(gte(clicks.at, monthStart))
+      : Promise.resolve([]),
+  ])
+
+  const map = new Map(rows.map((r) => [r.day, Number(r.total)]))
+  return {
+    clicksThisMonth: Number(monthRows[0]?.total ?? 0),
+    buckets: dates.map((date) => ({
+      date,
+      count: map.get(date) ?? 0,
+    })),
+  }
+}
+
 export async function getAdminDashboardSummary() {
   const generatedAt = Date.now()
   const monthStart = reportingMonthStart(generatedAt)
 
-  const [clickRow] = await db
-    .select({ total: count() })
-    .from(clicks)
-    .where(gte(clicks.at, monthStart))
-
-  const clickBuckets = await getDailyClicks(15, generatedAt)
-
-  const [unitCountRow] = await db.select({ total: count() }).from(units)
-  const [activeRow] = await db
-    .select({ total: count() })
-    .from(units)
-    .where(eq(units.status, 'ACTIVE'))
-  const [activeOutletRow] = await db
-    .select({ total: countDistinct(units.outletId) })
-    .from(units)
-    .where(and(eq(units.status, 'ACTIVE'), isNotNull(units.outletId)))
-  const [stockRow] = await db
-    .select({
-      total: count(),
-      available: sql<number>`sum(case when ${units.ownerId} is null then 1 else 0 end)`,
-      assigned: count(units.ownerId),
-      ready: sql<number>`sum(case when ${units.ownerId} is null and ${units.nfcEncodedAt} is not null then 1 else 0 end)`,
-    })
-    .from(units)
-    .where(eq(units.status, 'IN_STOCK'))
-  const [inactiveRow] = await db
-    .select({ total: count() })
-    .from(units)
-    .where(eq(units.status, 'INACTIVE'))
-
-  const recent = await db.query.units.findMany({
-    where: eq(units.status, 'ACTIVE'),
-    with: { outlet: true },
-    orderBy: [desc(units.activatedAt)],
-    limit: 8,
-  })
+  const [clickStats, [unitStats], recent] = await Promise.all([
+    queryClickStats(15, generatedAt, monthStart),
+    db
+      .select({
+        unitCount: count(),
+        activeCount: sql<number>`coalesce(sum(case when ${units.status} = 'ACTIVE' then 1 else 0 end), 0)`,
+        activeOutletCount: sql<number>`count(distinct case when ${units.status} = 'ACTIVE' then ${units.outletId} end)`,
+        inactiveCount: sql<number>`coalesce(sum(case when ${units.status} = 'INACTIVE' then 1 else 0 end), 0)`,
+        stockCount: sql<number>`coalesce(sum(case when ${units.status} = 'IN_STOCK' then 1 else 0 end), 0)`,
+        availableStockCount: sql<number>`coalesce(sum(case when ${units.status} = 'IN_STOCK' and ${units.ownerId} is null then 1 else 0 end), 0)`,
+        assignedStockCount: sql<number>`coalesce(sum(case when ${units.status} = 'IN_STOCK' and ${units.ownerId} is not null then 1 else 0 end), 0)`,
+        readyStockCount: sql<number>`coalesce(sum(case when ${units.status} = 'IN_STOCK' and ${units.ownerId} is null and ${units.nfcEncodedAt} is not null then 1 else 0 end), 0)`,
+      })
+      .from(units),
+    db
+      .select({
+        id: units.id,
+        publicId: units.publicId,
+        partnerRef: units.partnerRef,
+        activatedAt: units.activatedAt,
+        outletName: outlets.name,
+      })
+      .from(units)
+      .leftJoin(outlets, eq(units.outletId, outlets.id))
+      .where(eq(units.status, 'ACTIVE'))
+      .orderBy(desc(units.activatedAt))
+      .limit(8),
+  ])
 
   const {
     clicksToday,
     clicksLast7Days,
     clicksPrevious7Days,
     daily,
-  } = summarizeClickBuckets(clickBuckets)
+  } = summarizeClickBuckets(clickStats.buckets)
 
   return {
     generatedAt,
     reportingTimeZone: REPORTING_TIME_ZONE,
-    unitCount: Number(unitCountRow?.total ?? 0),
-    activeCount: Number(activeRow?.total ?? 0),
-    activeOutletCount: Number(activeOutletRow?.total ?? 0),
-    stockCount: Number(stockRow?.total ?? 0),
-    availableStockCount: Number(stockRow?.available ?? 0),
-    assignedStockCount: Number(stockRow?.assigned ?? 0),
-    readyStockCount: Number(stockRow?.ready ?? 0),
-    inactiveCount: Number(inactiveRow?.total ?? 0),
-    clicksThisMonth: Number(clickRow?.total ?? 0),
+    unitCount: Number(unitStats?.unitCount ?? 0),
+    activeCount: Number(unitStats?.activeCount ?? 0),
+    activeOutletCount: Number(unitStats?.activeOutletCount ?? 0),
+    stockCount: Number(unitStats?.stockCount ?? 0),
+    availableStockCount: Number(unitStats?.availableStockCount ?? 0),
+    assignedStockCount: Number(unitStats?.assignedStockCount ?? 0),
+    readyStockCount: Number(unitStats?.readyStockCount ?? 0),
+    inactiveCount: Number(unitStats?.inactiveCount ?? 0),
+    clicksThisMonth: clickStats.clicksThisMonth,
     clicksToday,
     clicksLast7Days,
     clicksPrevious7Days,
     recentStores: recent
-      .filter((unit) => unit.outlet?.name)
+      .filter((unit) => unit.outletName)
       .map((unit) => ({
         id: unit.id,
         publicId: unit.publicId,
         partnerRef: unit.partnerRef,
         activatedAt: stamp(unit.activatedAt),
-        outletName: unit.outlet?.name ?? null,
+        outletName: unit.outletName ?? null,
       })),
     daily,
   }
@@ -354,32 +408,8 @@ export async function releaseCardFromShop(unitId: string) {
 }
 
 export async function getDailyClicks(days = 14, now = Date.now()) {
-  const today = reportingDayKey(now)
-  const firstDay = shiftReportingDay(today, -(days - 1))
-  const since = reportingDayStart(firstDay)
-
-  const empty = () =>
-    Array.from({ length: days }, (_, i) => ({
-      date: shiftReportingDay(firstDay, i),
-      count: 0,
-    }))
-
-  const day = sqlDayBucket(clicks.at)
-  const rows = await db
-    .select({
-      day,
-      total: count(),
-    })
-    .from(clicks)
-    .where(gte(clicks.at, since))
-    .groupBy(day)
-    .orderBy(day)
-
-  const map = new Map(rows.map((r) => [r.day, Number(r.total)]))
-  return empty().map((row) => ({
-    ...row,
-    count: map.get(row.date) ?? 0,
-  }))
+  const { buckets } = await queryClickStats(days, now)
+  return buckets
 }
 
 export function summarizeClickBuckets(
