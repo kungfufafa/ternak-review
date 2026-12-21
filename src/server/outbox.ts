@@ -1,11 +1,8 @@
-import { count, desc, eq } from 'drizzle-orm'
+import { desc, eq, sql } from 'drizzle-orm'
 import { db } from '#/db'
 import { emailOutbox, reviewFeedbacks, whatsappOutbox } from '#/db/schema'
-import { getSmtpPublicSettings, isSmtpReady } from '#/server/smtp'
-import {
-  getWhatsappGatewayStatus,
-  isWhatsappGatewayOpen,
-} from '#/server/whatsapp'
+import { getSmtpPublicSettings } from '#/server/smtp'
+import { getWhatsappGatewayConnection } from '#/server/whatsapp-status'
 
 export type OutboundChannel = 'email' | 'whatsapp'
 export type OutboundLogItem = {
@@ -120,74 +117,45 @@ export async function listOutboundLogs(input?: {
 }
 
 export async function getOutboundLogSummary() {
-  const [
-    emailTotal,
-    emailFailed,
-    emailSent,
-    waTotal,
-    waFailed,
-    waQueued,
-    feedbackTotal,
-    feedbackFailed,
-    feedbackQueued,
-    smtp,
-    whatsapp,
-    emailReady,
-    whatsappOpen,
-  ] = await Promise.all([
-    db.select({ n: count() }).from(emailOutbox).then((rows) => Number(rows[0]?.n ?? 0)),
+  const [[counts], smtp, whatsapp] = await Promise.all([
     db
-      .select({ n: count() })
-      .from(emailOutbox)
-      .where(eq(emailOutbox.status, 'FAILED'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
-    db
-      .select({ n: count() })
-      .from(emailOutbox)
-      .where(eq(emailOutbox.status, 'SENT'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
-    db.select({ n: count() }).from(whatsappOutbox).then((rows) => Number(rows[0]?.n ?? 0)),
-    db
-      .select({ n: count() })
-      .from(whatsappOutbox)
-      .where(eq(whatsappOutbox.status, 'FAILED'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
-    db
-      .select({ n: count() })
-      .from(whatsappOutbox)
-      .where(eq(whatsappOutbox.status, 'QUEUED'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
-    db.select({ n: count() }).from(reviewFeedbacks).then((rows) => Number(rows[0]?.n ?? 0)),
-    db
-      .select({ n: count() })
-      .from(reviewFeedbacks)
-      .where(eq(reviewFeedbacks.status, 'FAILED'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
-    db
-      .select({ n: count() })
-      .from(reviewFeedbacks)
-      .where(eq(reviewFeedbacks.status, 'QUEUED'))
-      .then((rows) => Number(rows[0]?.n ?? 0)),
+      .select({
+        emailTotal: sql<number>`(select count(*) from ${emailOutbox})`,
+        emailFailed: sql<number>`(select count(*) from ${emailOutbox} where ${eq(emailOutbox.status, 'FAILED')})`,
+        emailSent: sql<number>`(select count(*) from ${emailOutbox} where ${eq(emailOutbox.status, 'SENT')})`,
+        waTotal: sql<number>`(select count(*) from ${whatsappOutbox})`,
+        waFailed: sql<number>`(select count(*) from ${whatsappOutbox} where ${eq(whatsappOutbox.status, 'FAILED')})`,
+        waQueued: sql<number>`(select count(*) from ${whatsappOutbox} where ${eq(whatsappOutbox.status, 'QUEUED')})`,
+        feedbackTotal: sql<number>`(select count(*) from ${reviewFeedbacks})`,
+        feedbackFailed: sql<number>`(select count(*) from ${reviewFeedbacks} where ${eq(reviewFeedbacks.status, 'FAILED')})`,
+        feedbackQueued: sql<number>`(select count(*) from ${reviewFeedbacks} where ${eq(reviewFeedbacks.status, 'QUEUED')})`,
+      })
+      .from(sql`(select 1)`),
     getSmtpPublicSettings(),
-    getWhatsappGatewayStatus(),
-    isSmtpReady(),
-    isWhatsappGatewayOpen(),
+    getWhatsappGatewayConnection(),
   ])
+
+  const emailReady =
+    smtp.enabled &&
+    Boolean(smtp.fromEmail.trim()) &&
+    smtp.hasPassword &&
+    (smtp.provider === 'resend' ||
+      (Boolean(smtp.host.trim()) && smtp.smtpSocketSupported))
 
   return {
     email: {
       ready: emailReady,
       provider: smtp.provider,
-      total: emailTotal,
-      sent: emailSent,
-      failed: emailFailed,
+      total: Number(counts?.emailTotal ?? 0),
+      sent: Number(counts?.emailSent ?? 0),
+      failed: Number(counts?.emailFailed ?? 0),
     },
     whatsapp: {
-      open: whatsappOpen,
+      open: whatsapp.open,
       status: whatsapp.status,
-      total: waTotal + feedbackTotal,
-      queued: waQueued + feedbackQueued,
-      failed: waFailed + feedbackFailed,
+      total: Number(counts?.waTotal ?? 0) + Number(counts?.feedbackTotal ?? 0),
+      queued: Number(counts?.waQueued ?? 0) + Number(counts?.feedbackQueued ?? 0),
+      failed: Number(counts?.waFailed ?? 0) + Number(counts?.feedbackFailed ?? 0),
     },
   }
 }
