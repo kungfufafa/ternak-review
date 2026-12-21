@@ -216,12 +216,46 @@ export async function listUnits(input?: {
   }
   const where = filters.length ? and(...filters) : undefined
 
-  const [totalRow] = await db
-    .select({ total: count() })
-    .from(units)
-    .leftJoin(outlets, eq(units.outletId, outlets.id))
-    .leftJoin(owners, eq(units.ownerId, owners.id))
-    .where(where)
+  const countQuery = needle
+    ? db
+        .select({ total: count() })
+        .from(units)
+        .leftJoin(outlets, eq(units.outletId, outlets.id))
+        .leftJoin(owners, eq(units.ownerId, owners.id))
+        .where(where)
+    : db.select({ total: count() }).from(units).where(where)
+
+  const queryPage = (targetPage: number) =>
+    db
+      .select({
+        id: units.id,
+        publicId: units.publicId,
+        type: units.type,
+        status: units.status,
+        holderId: units.ownerId,
+        holderName: owners.name,
+        holderEmail: owners.email,
+        nfcEncodedAt: units.nfcEncodedAt,
+        partnerRef: units.partnerRef,
+        activatedAt: units.activatedAt,
+        outletName: outlets.name,
+        outletAddress: outlets.formattedAddress,
+        batchId: units.batchId,
+        batchLabel: stockBatches.label,
+      })
+      .from(units)
+      .leftJoin(outlets, eq(units.outletId, outlets.id))
+      .leftJoin(owners, eq(units.ownerId, owners.id))
+      .leftJoin(stockBatches, eq(units.batchId, stockBatches.id))
+      .where(where)
+      .orderBy(desc(units.activatedAt), desc(units.createdAt))
+      .limit(pageSize)
+      .offset((targetPage - 1) * pageSize)
+
+  const [[totalRow], initialRows] = await Promise.all([
+    countQuery,
+    queryPage(page),
+  ])
 
   const total = Number(totalRow?.total ?? 0)
   const pageCount = Math.max(1, Math.ceil(total / pageSize) || 1)
@@ -231,31 +265,7 @@ export async function listUnits(input?: {
     return { units: [], total: 0, page: 1, pageSize, pageCount: 1 }
   }
 
-  const rows = await db
-    .select({
-      id: units.id,
-      publicId: units.publicId,
-      type: units.type,
-      status: units.status,
-      holderId: units.ownerId,
-      holderName: owners.name,
-      holderEmail: owners.email,
-      nfcEncodedAt: units.nfcEncodedAt,
-      partnerRef: units.partnerRef,
-      activatedAt: units.activatedAt,
-      outletName: outlets.name,
-      outletAddress: outlets.formattedAddress,
-      batchId: units.batchId,
-      batchLabel: stockBatches.label,
-    })
-    .from(units)
-    .leftJoin(outlets, eq(units.outletId, outlets.id))
-    .leftJoin(owners, eq(units.ownerId, owners.id))
-    .leftJoin(stockBatches, eq(units.batchId, stockBatches.id))
-    .where(where)
-    .orderBy(desc(units.activatedAt), desc(units.createdAt))
-    .limit(pageSize)
-    .offset((safePage - 1) * pageSize)
+  const rows = safePage === page ? initialRows : await queryPage(safePage)
 
   return {
     units: rows.map((row) => ({
